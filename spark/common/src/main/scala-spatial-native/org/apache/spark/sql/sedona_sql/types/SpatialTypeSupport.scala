@@ -71,6 +71,12 @@ object SpatialTypeSupport {
     case LegacySpatialInput(child) if isNativeGeography(child.dataType) => child
     case other => other
   }
+
+  /** The function of Sedona whose result `expression` gives as a value of a native type. */
+  def unwrapResult(expression: Expression): Expression = expression match {
+    case NativeSpatialResult(child, _) => child
+    case other => other
+  }
   def geometryType: DataType = GeometryType("ANY")
   def geometryType(srid: Int): DataType = GeometryType(srid)
   def geographyType: DataType = GeographyType("ANY")
@@ -96,6 +102,21 @@ object SpatialTypeSupport {
       native.assertSridAllowedForType(srid)
       NativeGeography.fromWkb(PublicWkbHeaderAdapter.toIsoWkb(wkb), srid).getValue
     case other => throw new IllegalArgumentException(s"Expected a geography type, got $other")
+  }
+
+  /**
+   * The WKB and the SRID of the native geography at `ordinal` of `row`, which is not null. The
+   * WKB is an array that the caller owns.
+   */
+  def nativeGeographyWkb(
+      row: SpecializedGetters,
+      ordinal: Int,
+      dataType: DataType): (Array[Byte], Int) = dataType match {
+    case _: GeographyType =>
+      val native = NativeGeography.fromValue(row.get(ordinal, dataType).asInstanceOf[BinaryView])
+      (native.toWkb(ByteOrder.nativeOrder()), native.srid())
+    case other =>
+      throw new IllegalArgumentException(s"Expected a native geography type, got $other")
   }
 
   /**

@@ -1047,7 +1047,7 @@ test_configurations = [
         ("line", 10.0),
         "4D_line",
         "ST_AsText(ST_ReducePrecision(geom, 2))",
-        "LINESTRING ZM(-1.38 1 -0.2950504181870827 1, -2.77 2 -0.5901008363741653 2, -4.15 3 -0.8851512545612479 3, 1.38 -1 0.2950504181870827 -1)",
+        "LINESTRING ZM(-1.38 1 -0.29505041818708266 1, -2.77 2 -0.5901008363741653 2, -4.15 3 -0.8851512545612479 3, 1.38 -1 0.29505041818708266 -1)",
     ),
     (
         stf.ST_Rotate,
@@ -2194,8 +2194,19 @@ class TestDataFrameAPI(TestBase):
         )
 
         df.withColumn(
-            "localOutlierFactor", ST_LocalOutlierFactor("geometry", 2, False)
+            "localOutlierFactor", ST_LocalOutlierFactor("geometry", 2)
         ).collect()
+
+    @pytest.mark.skipif(
+        os.getenv("SPARK_REMOTE") is not None and pyspark.__version__ < "4.0.0",
+        reason="LOF requires checkpoint directory which is not available in Spark Connect mode before Spark 4.0.0",
+    )
+    def test_lof_geography(self):
+        df = self.spark.createDataFrame([{"id": 1, "x": 2, "y": 3}]).withColumn(
+            "geog", f.expr("ST_GeomToGeography(ST_SetSRID(ST_Point(x, y), 4326))")
+        )
+
+        df.withColumn("localOutlierFactor", ST_LocalOutlierFactor("geog", 2)).collect()
 
     def test_expand_address_df_api(self):
         input_df = (

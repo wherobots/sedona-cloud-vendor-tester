@@ -110,6 +110,24 @@ public class FunctionsTest extends TestBase {
   }
 
   @Test
+  public void asWKTWritesEveryDigitOfTheCoordinate() throws Exception {
+    GeometryFactory geometryFactory = new GeometryFactory(new PrecisionModel(), 4326);
+    Geometry line =
+        geometryFactory.createLineString(
+            new Coordinate[] {
+              new Coordinate(0, 0),
+              new Coordinate(1e-17, 0.1 + 0.2),
+              new Coordinate(0.39452545497198344, 1e20)
+            });
+    String wkt =
+        "LINESTRING (0 0, 0.00000000000000001 0.30000000000000004, 0.39452545497198344 100000000000000000000)";
+    assertEquals(wkt, Functions.asWKT(line));
+    assertEquals("SRID=4326;" + wkt, Functions.asEWKT(line));
+    assertEquals(line, geomFromWKT(wkt, 4326));
+    assertEquals(line, geomFromEWKT(Functions.asEWKT(line)));
+  }
+
+  @Test
   public void asEWKT() throws Exception {
     GeometryFactory geometryFactory = new GeometryFactory(new PrecisionModel(), 4236);
     Geometry geometry = geometryFactory.createPoint(new Coordinate(1.0, 2.0));
@@ -1411,7 +1429,7 @@ public class FunctionsTest extends TestBase {
     Geometry[] polygons = Functions.s2ToGeom(cellIds);
     String actual = Functions.asWKT(Functions.union(polygons));
     String expected =
-        "POLYGON ((0.6014716838554667 -0.0000000000000254, 0.6014716838554158 -0.0000000000000254, -0.0000000000000254 -0.0000000000000254, -0.0000000000000254 0.6014385452363985, -0.0000000000000254 0.6014716838554667, -0.0000000000000254 1.2121321753162642, 0.6014716838554667 1.2121321753162642, 0.6014716838554667 1.2120654068310366, 1.2121321753162642 1.2120654068310366, 1.2121321753162642 0.6014385452364494, 1.2121321753162642 0.6013371003640015, 1.2121321753162642 -0.0000000000000254, 0.6014716838554667 -0.0000000000000254))";
+        "POLYGON ((0.6014716838554667 -0.000000000000025444437451708134, 0.6014716838554158 -0.000000000000025444437451708134, -0.000000000000025444437451708134 -0.000000000000025444437451708134, -0.000000000000025444437451708134 0.6014385452363985, -0.000000000000025444437451708134 0.6014716838554667, -0.000000000000025444437451708134 1.2121321753162642, 0.6014716838554667 1.2121321753162642, 0.6014716838554667 1.2120654068310366, 1.2121321753162642 1.2120654068310366, 1.2121321753162642 0.6014385452364494, 1.2121321753162642 0.6013371003640015, 1.2121321753162642 -0.000000000000025444437451708134, 0.6014716838554667 -0.000000000000025444437451708134))";
     assertEquals(expected, actual);
 
     Geometry[] points =
@@ -2932,6 +2950,20 @@ public class FunctionsTest extends TestBase {
   }
 
   @Test
+  public void removeRepeatedPointsMultiPointWithInterveningPoints() throws ParseException {
+    for (String wkt :
+        new String[] {
+          "MULTIPOINT ((0 0), (0.125 0), (0 10))",
+          "MULTIPOINT ((0 10), (0.125 0), (0 0))",
+          "MULTIPOINT ((0 0), (0 10), (0.125 0), (0.25 10))"
+        }) {
+      Geometry geom = Constructors.geomFromWKT(wkt, 0);
+      assertEquals(
+          "MULTIPOINT ((0 0), (0 10))", Functions.asWKT(Functions.removeRepeatedPoints(geom, 1)));
+    }
+  }
+
+  @Test
   public void removeRepeatedPointsLineString() throws ParseException {
     Geometry geom = Constructors.geomFromWKT("LINESTRING (0 0, 0 0, 1 1, 0 0, 1 1, 2 2)", 2000);
     Geometry actualGeom = Functions.removeRepeatedPoints(geom);
@@ -4371,6 +4403,15 @@ public class FunctionsTest extends TestBase {
   }
 
   @Test
+  public void expandZCoordinatesAreEditedOnce() {
+    Geometry point = GEOMETRY_FACTORY.createPoint(new Coordinate(0, 0, 0));
+    Geometry geom = Functions.translate(Functions.expand(point, 1), 10, 20, 30);
+    assertEquals(
+        "POLYGON Z((9 19 29, 9 21 29, 11 21 31, 11 19 31, 9 19 29))", Functions.asWKT(geom));
+    assertEquals(4.0, Functions.area(geom), 0.0);
+  }
+
+  @Test
   public void testBuffer() {
     Polygon polygon =
         GEOMETRY_FACTORY.createPolygon(coordArray(50, 50, 50, 150, 150, 150, 150, 50, 50, 50));
@@ -5129,6 +5170,7 @@ public class FunctionsTest extends TestBase {
     assertEquals(actualResult, expectedResult);
   }
 
+  @Test
   public void affineEmpty3D() {
     LineString emptyLineString = GEOMETRY_FACTORY.createLineString();
     String expected = emptyLineString.toText();
@@ -6491,13 +6533,13 @@ public class FunctionsTest extends TestBase {
     Geometry pointOrigin = Constructors.geomFromEWKT("POINT (0 0)");
     result = Functions.asEWKT(Functions.rotate(lineString, 10, pointOrigin));
     assertEquals(
-        "LINESTRING (0 0, -0.8390715290764524 -0.5440211108893698, -0.2950504181870827 -1.383092639965822, 0 0)",
+        "LINESTRING (0 0, -0.8390715290764524 -0.5440211108893698, -0.29505041818708266 -1.383092639965822, 0 0)",
         result);
 
     lineString = Constructors.geomFromEWKT("LINESTRING (0 0, 1 0, 1 1, 0 0)");
     result = Functions.asEWKT(Functions.rotate(lineString, 10, 0, 0));
     assertEquals(
-        "LINESTRING (0 0, -0.8390715290764524 -0.5440211108893698, -0.2950504181870827 -1.383092639965822, 0 0)",
+        "LINESTRING (0 0, -0.8390715290764524 -0.5440211108893698, -0.29505041818708266 -1.383092639965822, 0 0)",
         result);
   }
 

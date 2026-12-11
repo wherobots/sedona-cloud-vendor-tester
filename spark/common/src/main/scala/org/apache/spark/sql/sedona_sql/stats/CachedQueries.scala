@@ -16,25 +16,14 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-package org.apache.sedona.core.enums;
+package org.apache.spark.sql.sedona_sql.stats
 
-/**
- * The DistanceMetric enum represents the different distance metrics that can be used in the
- * application.
- */
-public enum DistanceMetric {
-  /** The Euclidean distance metric, also known as straight line distance. */
-  EUCLIDEAN,
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.sedona_sql.DataFrameShims
 
-  /**
-   * The Haversine distance metric, which measures the shortest distance between two points on the
-   * surface of a sphere.
-   */
-  HAVERSINE,
+/** Removes the cached queries that the statistics functions leave behind. */
+object CachedQueries {
 
-  /**
-   * The Spheroid distance metric, which measures the shortest distance between two points on the
-   * surface of a spheroid.
-   */
-  SPHEROID
+  /** Removes every cached query that reads `df` from the cache, and frees its data. */
+  def uncacheQueriesReading(df: DataFrame): Unit = DataFrameShims.uncacheQueriesReading(df)
 }

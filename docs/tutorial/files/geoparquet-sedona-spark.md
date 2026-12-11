@@ -144,6 +144,8 @@ Sedona's functions, such as `ST_AsText` and `ST_Buffer`, accept such a column. S
 
 `GEOGRAPHY` columns are read as geography columns: Sedona's geography type on Spark 4.1, and Spark's native geography type on Spark 4.2 and later. The SRID comes from the `crs` property by the rules above, so a column without one has SRID 4326, and a column in another geographic CRS, such as NAD83 (`EPSG:4269`), has the SRID of that CRS.
 
+PySpark 4.2 has its own table of spatial reference systems, with SRID 0, 3857 and 4326 only. On its own, it fails with an error such as `ST_INVALID_CRS_VALUE` when a program reads the schema or collects the rows of a native geometry or geography column with another SRID, such as a NAD83 geography column. A program that imports `sedona.spark` does not have this limit: PySpark then looks up the SRIDs that its table lacks in the JVM of the Spark session. A Spark Connect client has no JVM in its process, so the limit stays there. To read such a column from a Spark Connect client, give it the type `GEOMETRY(ANY)` or `GEOGRAPHY(ANY)` in a schema.
+
 Three kinds of `GEOGRAPHY` columns need a schema from you.
 
 The first is a column whose edges follow an algorithm other than `spherical`, which is `vincenty`, `thomas`, `andoyer` or `karney`. Sedona computes on a sphere, so it rejects the column. A schema in which the column is binary returns its WKB:
@@ -179,7 +181,11 @@ A `GEOGRAPHY` column is not read as a geometry column. Sedona rejects a schema t
 
 A file that Sedona rejects for one of these reasons is not a corrupt file. The read fails for it with the option `ignoreCorruptFiles` as well, and does not leave the file out.
 
-Sedona applies a filter on a geography column to the rows and does not use the bounding boxes of the files for it, because these are planar.
+The files of a dataset do not have to store a geography column in the same way. A file without a geography in the column takes the CRS of the files that have one, whatever CRS it states itself. And a file in which Sedona stored the column as its own geography type, as a GeoParquet 1.1 write does, is read next to files with a `GEOGRAPHY` column. On Spark 4.2 and later a geography without an SRID in such a file has SRID 4326.
+
+A filter on a geography column skips the row groups that the geography of the query is outside of. Sedona reads the bounding box in the geospatial statistics of each row group for it, which is a box on the sphere. It does not use the `bbox` of the GeoParquet metadata of a file, which is planar. See [Push geography predicates to GeoParquet](../../api/sql/Optimizer.md#push-geography-predicates-to-geoparquet). A filter on a geometry column skips row groups as well, by the planar box in the statistics of each row group, after it has skipped files by their `bbox`. See [Push spatial predicates to GeoParquet](../../api/sql/Optimizer.md#push-spatial-predicates-to-geoparquet).
+
+A filter by a distance in meters skips data when it is `ST_DWithin` between geographies. `ST_DistanceSphere`, `ST_DistanceSpheroid` and `ST_DWithin` with `useSpheroid` set to `true` are between geometries, and are applied to every row. To filter by a distance in meters, the recommended way is to store the column as a geography column and filter it with `ST_DWithin`, which skips row groups. For a dataset that stays stored as geometries, `ST_DWithin(ST_GeomToGeography(geom), ...)` reads the geometry column as geographies in the query, and skips files and row groups. See [Filter by a distance](../../api/sql/Optimizer.md#filter-by-a-distance).
 
 Spark 3.5 and 4.0 ship a Parquet library that predates these logical types and cannot open such files.
 
@@ -348,6 +354,16 @@ On Spark 4.1 the SRID belongs to each geometry and not to the column, while a Ge
 Sedona has to know the CRS before it writes the first row, so it holds the rows before the first geometry in memory, up to 16 MB per file. `geoparquet.srid.lookahead.bytes` changes that limit. A column that has shown no geometry by then is written with an unknown CRS, and a later geometry with an SRID fails the write.
 
 Set `geoparquet.crs` or `geoparquet.crs.<column_name>` to state the CRS yourself. Sedona then writes it as given and does not compare it with the SRIDs of the geometries.
+
+A geography column is stored in the `GEOGRAPHY` logical type with spherical edges, as WKB, and the GeoParquet metadata lists it with `"edges": "spherical"`. A file can have geography columns and no geometry column. Sedona writes no `bbox` for a geography column, because the `bbox` of the GeoParquet metadata is planar.
+
+The row groups of a geography column have geospatial statistics as well. The Parquet library has no algorithm for a geography column, so Sedona computes them: the geometry types, and a bounding box in longitude and latitude. The box covers the edges of the geographies on the sphere and not only their vertices. It reaches a pole for a polygon around that pole, and its `xmin` is above its `xmax` when it crosses the antimeridian, as the Parquet format defines. It has no bounds for Z and M. The Parquet options `parquet.column.statistics.enabled` and `parquet.column.statistics.enabled#<column_name>` turn these statistics off with the value `false`, as they do for the statistics of the Parquet library. An encrypted file gets none.
+
+The CRS of a geography column follows the rules of a geometry column, and `geoparquet.crs` and `geoparquet.crs.<column_name>` apply to it as well. There is one difference on Spark 4.1: a geography without an SRID is written as OGC:CRS84, and so is a column without any geography in the file.
+
+The `GEOGRAPHY` logical type takes a geographic CRS, with longitudes from -180 to 180 and latitudes from -90 to 90. Sedona's own geography type on Spark 4.1 takes any SRID and any coordinates, so a write fails for a geography column whose CRS is a projected one, and for a geography outside these bounds.
+
+A GeoParquet 1.1 file has no geography type. On Spark 4.1 and earlier, Sedona stores a column of its own geography type there in a form that only Sedona reads back. On Spark 4.2 and later a write of a column of Spark's native geography type to a GeoParquet 1.1 file fails, so set `geoparquet.version` to `2.0.0` for it.
 
 Spark 3.5 and 4.0 ship a Parquet library that predates the `GEOMETRY` logical type. Sedona writes GeoParquet 1.1 on these versions and rejects `geoparquet.version` `2.0.0`.
 

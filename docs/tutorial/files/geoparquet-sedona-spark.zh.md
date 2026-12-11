@@ -144,6 +144,8 @@ Sedona 的函数，例如 `ST_AsText` 和 `ST_Buffer`，可以处理这样的列
 
 `GEOGRAPHY` 列会被读取为地理列：在 Spark 4.1 上是 Sedona 的地理类型，在 Spark 4.2 及更高版本上是 Spark 原生地理类型。SRID 按上述规则取自 `crs` 属性，因此没有该属性的列 SRID 为 4326，使用其他地理坐标系（例如 NAD83，即 `EPSG:4269`）的列 SRID 为该坐标系的 SRID。
 
+PySpark 4.2 自带一张空间参考系统表，其中只有 SRID 0、3857 和 4326。仅靠这张表，程序在读取其他 SRID 的原生几何列或地理列（例如 NAD83 地理列）的 schema，或收集其中的行时会失败，并报出 `ST_INVALID_CRS_VALUE` 之类的错误。导入了 `sedona.spark` 的程序没有这个限制：此时 PySpark 会在 Spark 会话的 JVM 中查找表里没有的 SRID。Spark Connect 客户端的进程中没有 JVM，因此这个限制在那里依然存在。要在 Spark Connect 客户端中读取这样的列，请在 schema 中把它声明为 `GEOMETRY(ANY)` 或 `GEOGRAPHY(ANY)` 类型。
+
 有三类 `GEOGRAPHY` 列需要您提供 schema。
 
 第一类是边的插值算法不是 `spherical` 的列，即 `vincenty`、`thomas`、`andoyer` 或 `karney`。Sedona 在球面上计算，因此会拒绝这样的列。在 schema 中把该列声明为二进制类型，即可读出它的 WKB：
@@ -179,7 +181,11 @@ df = (
 
 因上述原因被 Sedona 拒绝的文件并不是损坏的文件。即使设置了 `ignoreCorruptFiles` 选项，读取也会失败，而不会跳过该文件。
 
-对地理列的过滤条件，Sedona 会逐行计算，不会使用文件的边界框，因为这些边界框是平面的。
+同一数据集中的文件不必以相同的方式存储地理列。某个文件的该列中没有任何地理对象时，无论它自身声明了什么 CRS，都采用其他含有地理对象的文件的 CRS。如果某个文件把该列按 Sedona 自有的地理类型存储（GeoParquet 1.1 写入就是如此），它也可以与含有 `GEOGRAPHY` 列的文件一起读取。在 Spark 4.2 及更高版本上，这类文件中没有 SRID 的地理对象的 SRID 为 4326。
+
+对地理列的过滤条件会跳过查询的地理对象不在其中的行组。Sedona 为此读取每个行组的地理空间统计信息中的边界框，它是球面上的边界框。Sedona 不使用文件的 GeoParquet 元数据中的 `bbox`，因为它是平面的。参见[查询优化器](../../api/sql/Optimizer.md)中的“将地理谓词下推到 GeoParquet”一节。对几何列的过滤条件同样会跳过行组：先按文件的 `bbox` 跳过文件，再按每个行组统计信息中的平面边界框跳过行组。参见[查询优化器](../../api/sql/Optimizer.md)中的“将空间谓词下推到 GeoParquet”一节。
+
+按以米为单位的距离过滤时，如果谓词是地理对象之间的 `ST_DWithin`，就会跳过数据。`ST_DistanceSphere`、`ST_DistanceSpheroid` 以及 `useSpheroid` 为 `true` 的 `ST_DWithin` 是几何对象之间的谓词，会对每一行计算。要按以米为单位的距离过滤，推荐的做法是把该列存为地理列，并用 `ST_DWithin` 过滤，这样会跳过行组。对于仍以几何列存储的数据集，`ST_DWithin(ST_GeomToGeography(geom), ...)` 在查询中把几何列当作地理对象读取，会跳过文件和行组。参见[查询优化器](../../api/sql/Optimizer.md)中的“按距离过滤”一节。
 
 Spark 3.5 和 4.0 自带的 Parquet 库早于这些逻辑类型，无法打开此类文件。
 
@@ -343,6 +349,16 @@ Sedona 的 `geoparquet` 读取器会把 GeoParquet 2.0 文件的几何列读取�
 Sedona 必须在写出第一行之前知道 CRS，因此会把第一个几何对象之前的行暂存在内存中，每个文件最多 16 MB。`geoparquet.srid.lookahead.bytes` 可以修改这一上限。到达上限时仍未出现几何对象的列会以未知 CRS 写出，之后如果出现带 SRID 的几何对象，写出会失败。
 
 设置 `geoparquet.crs` 或 `geoparquet.crs.<column_name>` 可以自行指定 CRS。此时 Sedona 按给定值写出，不再与几何对象的 SRID 比较。
+
+地理列以 WKB 存入边为球面（spherical）的 `GEOGRAPHY` 逻辑类型，GeoParquet 元数据中该列带有 `"edges": "spherical"`。文件可以只有地理列而没有几何列。Sedona 不为地理列写出 `bbox`，因为 GeoParquet 元数据中的 `bbox` 是平面的。
+
+地理列的行组同样带有地理空间统计信息。Parquet 库没有针对地理列的算法，因此由 Sedona 计算：几何类型，以及以经纬度表示的边界框。该边界框覆盖地理对象在球面上的边，而不仅是顶点。多边形包围极点时，边界框延伸到该极点；跨越 180° 经线时，其 `xmin` 大于 `xmax`，与 Parquet 格式的定义一致。边界框不含 Z 和 M 的范围。把 Parquet 选项 `parquet.column.statistics.enabled` 或 `parquet.column.statistics.enabled#<column_name>` 设为 `false` 即可关闭这些统计信息，与关闭 Parquet 库自身的统计信息相同。加密文件不带这些统计信息。
+
+地理列的 CRS 遵循几何列的规则，`geoparquet.crs` 和 `geoparquet.crs.<column_name>` 同样适用。在 Spark 4.1 上有一点不同：没有 SRID 的地理对象按 OGC:CRS84 写出，文件中没有任何地理对象的列也是如此。
+
+`GEOGRAPHY` 逻辑类型要求使用地理 CRS，经度范围为 -180 到 180，纬度范围为 -90 到 90。Spark 4.1 上 Sedona 自有的地理类型接受任意 SRID 和任意坐标，因此如果地理列的 CRS 是投影 CRS，或者某个地理对象超出上述范围，写入会失败。
+
+GeoParquet 1.1 文件没有地理类型。在 Spark 4.1 及更早版本上，Sedona 会把自己的地理类型的列以只有 Sedona 能读回的形式存入这样的文件。在 Spark 4.2 及更高版本上，把 Spark 原生地理类型的列写入 GeoParquet 1.1 文件会失败，请为此把 `geoparquet.version` 设为 `2.0.0`。
 
 Spark 3.5 和 4.0 自带的 Parquet 库早于 `GEOMETRY` 逻辑类型。Sedona 在这些版本上写出 GeoParquet 1.1，并拒绝把 `geoparquet.version` 设为 `2.0.0`。
 

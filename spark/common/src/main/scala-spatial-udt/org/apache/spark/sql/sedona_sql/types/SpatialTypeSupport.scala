@@ -34,6 +34,7 @@ object SpatialTypeSupport {
   val usesNativeTypes: Boolean = false
   def unwrapGeometryInput(expression: Expression): Expression = expression
   def unwrapGeographyInput(expression: Expression): Expression = expression
+  def unwrapResult(expression: Expression): Expression = expression
   def geometryType: DataType = GeometryUDT()
   def geometryType(srid: Int): DataType = geometryType
   def geographyType: DataType = GeographyUDT()
@@ -46,6 +47,14 @@ object SpatialTypeSupport {
   /** The value of a geography column for the geography that `wkb` is the WKB of. */
   def geographyFromWkb(wkb: Array[Byte], srid: Int, dataType: DataType): Any =
     GeographySerializer.serializeWkb(wkb, srid)
+
+  /** This build has no native geography type. */
+  def nativeGeographyWkb(
+      row: SpecializedGetters,
+      ordinal: Int,
+      dataType: DataType): (Array[Byte], Int) =
+    throw new IllegalArgumentException(s"Expected a native geography type, got $dataType")
+
   def geometrySrid(dataType: DataType): Option[Int] = None
 
   /** Spark has a registry of coordinate reference systems only where it has native types. */

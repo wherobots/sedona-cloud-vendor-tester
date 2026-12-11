@@ -89,14 +89,17 @@ class GeoParquetFileFormat(val spatialFilter: Option[GeoParquetSpatialFilter])
       job: Job,
       options: Map[String, String],
       dataSchema: StructType): OutputWriterFactory = {
-    // Fail on the driver, not in every write task
-    GeoParquetWriteSupport.requireGeometryColumn(dataSchema)
     val sqlConf = new PortableSQLConf(sparkSession.sessionState.conf)
     val parquetOptions = new ParquetOptions(options, sqlConf)
 
     val conf = ContextUtil.getConfiguration(job)
     GeoParquetWriteSupport.setWriteOptions(options, dataSchema, conf)
     GeoParquetWriteSupport.requireSupportedVersion(conf)
+    // Fail on the driver, not in every write task
+    GeoParquetWriteSupport.requireGeometryColumn(
+      dataSchema,
+      Option(conf.get(GeoParquetMetaData.GEOPARQUET_VERSION_KEY))
+        .getOrElse(GeoParquetMetaData.VERSION))
 
     val committerClass =
       conf.getClass(
@@ -172,10 +175,15 @@ class GeoParquetFileFormat(val spatialFilter: Option[GeoParquetSpatialFilter])
           path: String,
           dataSchema: StructType,
           context: TaskAttemptContext): OutputWriter = {
-        // A GeoParquet 2 file needs the CRS of its GeometryUDT columns before the first row
+        // A GeoParquet 2 file needs the CRS of its GeometryUDT and GeographyUDT columns before
+        // the first row
         val columns =
           GeoParquetWriteSupport.columnsWithoutCrs(dataSchema, context.getConfiguration)
-        if (columns.isEmpty) new ParquetOutputWriter(path, context)
+        // The row groups of its geography columns get statistics from Sedona, which needs the
+        // Parquet writer of the file for them
+        val statistics =
+          GeoParquetWriteSupport.collectsGeographyStatistics(dataSchema, context.getConfiguration)
+        if (columns.isEmpty && !statistics) new ParquetOutputWriter(path, context)
         else new FirstGeometryOutputWriter(path, context, dataSchema, columns)
       }
 
@@ -249,14 +257,19 @@ class GeoParquetFileFormat(val spatialFilter: Option[GeoParquetSpatialFilter])
       assert(file.partitionValues.numFields == partitionSchema.size)
 
       val filePath = file.toPath
-      val split = new FileSplit(filePath, file.start, file.length, Array.empty[String])
+      val wholeSplit = new FileSplit(filePath, file.start, file.length, Array.empty[String])
 
       val sharedConf = broadcastedHadoopConf.value.value
 
-      val footerFileMetaData =
-        ParquetFooterReader
-          .readFooter(sharedConf, file, ParquetFooterReader.SKIP_ROW_GROUPS)
-          .getFileMetaData
+      // A filter that reads the statistics of row groups needs the row groups of this split
+      val readsRowGroups =
+        GeoParquetRowGroupFilter.supported && spatialFilter.exists(_.usesRowGroupStatistics)
+      val footer = ParquetFooterReader.readFooter(
+        sharedConf,
+        file,
+        if (readsRowGroups) ParquetFooterReader.WITH_ROW_GROUPS
+        else ParquetFooterReader.SKIP_ROW_GROUPS)
+      val footerFileMetaData = footer.getFileMetaData
       val datetimeRebaseSpec = InternalDataSourceUtils.datetimeRebaseSpec(
         footerFileMetaData.getKeyValueMetaData.get,
         datetimeRebaseModeInRead)
@@ -300,15 +313,51 @@ class GeoParquetFileFormat(val spatialFilter: Option[GeoParquetSpatialFilter])
         pushed
       }
 
+      // The row groups of this split, which a filter on their statistics reads
+      val rowGroups = if (readsRowGroups) footer.getBlocks.asScala.toSeq else Seq.empty
+      // A scan rejects some columns at their first value only. A file or a row group that a
+      // filter leaves out must not keep the scan from that value, in whichever column of the
+      // read it is, so nothing is left out of a split with such a value.
+      lazy val rejectsValue = {
+        lazy val ofSplit =
+          if (readsRowGroups) rowGroups
+          else
+            ParquetFooterReader
+              .readFooter(sharedConf, file, ParquetFooterReader.WITH_ROW_GROUPS)
+              .getBlocks
+              .asScala
+              .toSeq
+        requiredSchema.exists(
+          GeoParquetRowGroupFilter
+            .rejectsValue(_, footerFileMetaData, ofSplit, sharedConf, options, requiredSchema))
+      }
       // Prune file scans using pushed down spatial filters and per-column bboxes in geoparquet metadata
       val shouldScanFile =
         GeoParquetMetaData.parseKeyValueMetaData(footerFileMetaData.getKeyValueMetaData).forall {
           metadata => spatialFilter.forall(_.evaluate(metadata.columns))
+        } || rejectsValue
+      // Prune the row groups of this split using their geospatial statistics
+      val keptRowGroups =
+        if (shouldScanFile) spatialFilter.fold(rowGroups) { filter =>
+          if (rowGroups.isEmpty || rejectsValue) rowGroups
+          else
+            GeoParquetRowGroupFilter.select(
+              rowGroups,
+              filter,
+              // The filter names a column of the read, which is not always the name of the
+              // column of the file
+              name =>
+                requiredSchema
+                  .find(_.name == name)
+                  .flatMap(GeoParquetRowGroupFilter
+                    .fileColumn(_, footerFileMetaData, sharedConf, requiredSchema)))
         }
-      if (!shouldScanFile) {
-        // The entire file is pruned so that we don't need to scan this file. A scan rejects a
-        // file that stores a column in a way that the schema of the read does not take, and
-        // the filter must not decide whether a read fails, so such a file is rejected here too.
+        else rowGroups
+      if (!shouldScanFile || (rowGroups.nonEmpty && keptRowGroups.isEmpty)) {
+        // The entire file, or every row group of this split, is pruned so that we don't need to
+        // scan it. A scan rejects a file that stores a column in a way that the schema of the
+        // read does not take, and the filter must not decide whether a read fails, so such a
+        // file is rejected here too.
         val readSupport = new GeoParquetReadSupport(
           None,
           enableVectorizedReader = false,
@@ -361,18 +410,38 @@ class GeoParquetFileFormat(val spatialFilter: Option[GeoParquetSpatialFilter])
           datetimeRebaseSpec,
           int96RebaseSpec,
           options)
-        val reader = if (combinedPushed.isDefined && enableRecordFilter) {
-          val parquetFilter = FilterCompat.get(combinedPushed.get, null)
-          new ParquetRecordReader[InternalRow](readSupport, parquetFilter)
-        } else {
-          new ParquetRecordReader[InternalRow](readSupport)
+        def open(split: InputSplit): RecordReaderIterator[InternalRow] = {
+          val reader = if (combinedPushed.isDefined && enableRecordFilter) {
+            val parquetFilter = FilterCompat.get(combinedPushed.get, null)
+            new ParquetRecordReader[InternalRow](readSupport, parquetFilter)
+          } else {
+            new ParquetRecordReader[InternalRow](readSupport)
+          }
+          val readerWithRowIndexes =
+            ParquetRowIndexUtil.addRowIndexToRecordReaderIfNeeded(reader, requiredSchema)
+          val iter = new RecordReaderIterator[InternalRow](readerWithRowIndexes)
+          try {
+            readerWithRowIndexes.initialize(split, hadoopAttemptContext)
+            iter
+          } catch {
+            case e: Throwable =>
+              // SPARK-23457: In case there is an exception in initialization, close the iterator
+              // to avoid leaking resources.
+              iter.close()
+              throw e
+          }
         }
-        val readerWithRowIndexes =
-          ParquetRowIndexUtil.addRowIndexToRecordReaderIfNeeded(reader, requiredSchema)
-        val iter = new RecordReaderIterator[InternalRow](readerWithRowIndexes)
+        val iter =
+          if (keptRowGroups.size == rowGroups.size) open(wholeSplit)
+          else
+            // A row group starts where its first column does. The footer of a file whose first
+            // column is encrypted says where that is to a reader with the key of that column
+            // only, which a read of other columns need not have. The split is then read as a
+            // whole: a filter drops the rows of the other row groups.
+            Try(keptRowGroups.map(_.getStartingPos).toArray).toOption.fold(open(wholeSplit)) {
+              starts => GeoParquetFileFormat.openRowGroups(wholeSplit, starts, sharedConf)(open)
+            }
         try {
-          readerWithRowIndexes.initialize(split, hadoopAttemptContext)
-
           val fullSchema =
             DataTypeUtils.toAttributes(requiredSchema) ++ DataTypeUtils.toAttributes(
               partitionSchema)
@@ -387,8 +456,6 @@ class GeoParquetFileFormat(val spatialFilter: Option[GeoParquetSpatialFilter])
           }
         } catch {
           case e: Throwable =>
-            // SPARK-23457: In case there is an exception in initialization, close the iterator to
-            // avoid leaking resources.
             iter.close()
             throw e
         }
@@ -399,7 +466,8 @@ class GeoParquetFileFormat(val spatialFilter: Option[GeoParquetSpatialFilter])
   override def supportDataType(dataType: DataType): Boolean = dataType match {
     // Explicit ANY read schemas preserve per-file CRSs. prepareWrite rejects ANY outputs.
     case dt if SpatialTypeSupport.isNativeGeometry(dt) => true
-    // A read returns GEOGRAPHY columns in this type. prepareWrite rejects it.
+    // A read returns GEOGRAPHY columns in this type. prepareWrite rejects it for a GeoParquet 1
+    // file, which has no type for it.
     case dt if SpatialTypeSupport.isNativeGeography(dt) => true
     case StructType(fields) => fields.forall(field => supportDataType(field.dataType))
     case ArrayType(elementType, _) => supportDataType(elementType)
@@ -411,6 +479,41 @@ class GeoParquetFileFormat(val spatialFilter: Option[GeoParquetSpatialFilter])
 }
 
 object GeoParquetFileFormat extends Logging {
+
+  /**
+   * Opens the row groups of a file that start at `starts`, and no other row group, with `open`.
+   * The Parquet reader finds the row groups of such a split by where they start, not by the bytes
+   * of the split. It fails when it does not find each of them, and leaves the file open that it
+   * was looking in. So the footer is read here first, with the filter that the reader will use.
+   * `whole`, the split with all of these row groups, is opened when one of them is not found: a
+   * filter drops the rows of the other row groups.
+   */
+  private[apache] def openRowGroups[T](
+      whole: FileSplit,
+      starts: Array[Long],
+      configuration: Configuration)(open: InputSplit => T): T = {
+    val found = ParquetFooterReader
+      .readFooter(configuration, whole.getPath, ParquetMetadataConverter.offsets(starts: _*))
+      .getBlocks
+      .size
+    if (found == starts.length) {
+      open(
+        new ParquetInputSplit(
+          whole.getPath,
+          whole.getStart,
+          whole.getStart + whole.getLength,
+          whole.getLength,
+          Array.empty[String],
+          starts))
+    } else {
+      logWarning(
+        s"Reading every row group of ${whole.getPath} in bytes ${whole.getStart} to " +
+          s"${whole.getStart + whole.getLength}: the footer has $found of the " +
+          s"${starts.length} row groups that the spatial filter keeps at the offsets that " +
+          "the row groups start at")
+      open(whole)
+    }
+  }
 
   /**
    * Rejects a file that a filter leaves out of a scan if the scan would reject it for the way it
@@ -446,9 +549,10 @@ object GeoParquetFileFormat extends Logging {
       sparkSession: SparkSession): (Option[StructType], Set[String]) = {
     val caseSensitive = sparkSession.sessionState.conf.caseSensitiveAnalysis
     val corruptFiles = sparkSession.sparkContext.collectionAccumulator[String]
-    // `undecided` are the columns that the files differ in. A file that states no CRS for a
-    // geometry column of them and has no value in it states a geometry column of any SRID, and
-    // a file that a scan would skip as a corrupt one leaves out all of its columns.
+    // `undecided` are the columns that the files differ in. A file that has no value in one of
+    // them states a column of any SRID: a geometry column that it states no CRS for, and a
+    // geography column, which a file cannot leave without a CRS. A file that a scan would skip
+    // as a corrupt one leaves out all of its columns.
     def reader(undecided: Set[String]) =
       (files: Seq[FileStatus], conf: Configuration, ignoreCorruptFiles: Boolean) => {
         ParquetFileFormat.readParquetFootersInParallel(conf, files, ignoreCorruptFiles).flatMap {
@@ -466,10 +570,10 @@ object GeoParquetFileFormat extends Logging {
               .sortBy(_.getName)
               .flatMap { field =>
                 if (converter.isGeometryColumn(field)) {
-                  val srid = converter.geometrySrid(field)
+                  val srid = converter.geometrySrid(field, column = true)
                   Some(field.getName -> SpatialTypeSupport.geometryType(srid))
                 } else if (ParquetGeospatialTypes.describe(field).isDefined) {
-                  val srid = converter.geographySrid(field)
+                  val srid = converter.geographySrid(field, column = true)
                   Some(field.getName -> SpatialTypeSupport.geographyType(srid))
                 } else None
               }
@@ -479,7 +583,11 @@ object GeoParquetFileFormat extends Logging {
               undecided(columnKey(name, caseSensitive))
             }
             val withoutCrs = SpatialTypeSupport.geometryType(0)
-            val mayHaveNoValues = inQuestion.collect { case (name, `withoutCrs`) => name }
+            val mayHaveNoValues = inQuestion.collect {
+              case (name, dataType)
+                  if dataType == withoutCrs || SpatialTypeSupport.isGeography(dataType) =>
+                name
+            }
             if (mayHaveNoValues.isEmpty && !(ignoreCorruptFiles && inQuestion.nonEmpty)) {
               Some(schemaOf(columns))
             } else {
@@ -489,7 +597,9 @@ object GeoParquetFileFormat extends Logging {
                 case Some(rowGroups) =>
                   val withoutAny = mayHaveNoValues.filter(hasNoValues(rowGroups, _)).toSet
                   Some(schemaOf(columns.map {
-                    case (name, _) if withoutAny(name) => name -> withAnySrid
+                    case (name, dataType) if withoutAny(name) =>
+                      name -> (if (SpatialTypeSupport.isGeography(dataType)) anyGeographySrid
+                               else withAnySrid)
                     case column => column
                   }))
                 case None =>
@@ -502,8 +612,10 @@ object GeoParquetFileFormat extends Logging {
       }
     // A writer that takes the CRS of a column from its geometries has none to state for a file
     // without a geometry in the column, so such a file fits the CRS that the other files
-    // state. The column is a geometry column all the same, which does not fit a geography
-    // column. And a file that a scan skips as a corrupt one has no say in what the files state.
+    // state. The same holds for a geography column, for which such a writer states OGC:CRS84.
+    // The column is a geometry or a geography column all the same, and the one does not fit
+    // the other. And a file that a scan skips as a corrupt one has no say in what the files
+    // state.
     // Finding these files takes their row groups. That is only worth it where the files differ
     // in a column, which the first pass marks with a type that no file states. The second pass
     // looks at the row groups of the files with such a column, and rejects the files that
@@ -527,8 +639,9 @@ object GeoParquetFileFormat extends Logging {
         reader(undecided),
         requireSameColumns _)
       // A column that no file has a value in keeps what its files state
-      val stated =
-        settled.map(schema => StructType(schema.fields.filterNot(_.dataType == withAnySrid)))
+      val stated = settled.map(schema =>
+        StructType(schema.fields.filterNot(field =>
+          field.dataType == withAnySrid || field.dataType == anyGeographySrid)))
       (stated, corruptFiles.value.asScala.toSet)
     } else (merged, Set.empty)
   }
@@ -570,6 +683,12 @@ object GeoParquetFileFormat extends Logging {
    * another file states.
    */
   private val withAnySrid: DataType = SpatialTypeSupport.geometryType
+
+  /**
+   * As [[withAnySrid]], for a geography column of a file that has no value in the column. Such a
+   * file states a CRS for the column all the same, which a GEOGRAPHY column cannot be without.
+   */
+  private val anyGeographySrid: DataType = SpatialTypeSupport.geographyType
 
   /** Whether the first pass of [[mergeGeometrySchemasInParallel]] gave a column this type. */
   private def isUndecided(dataType: DataType): Boolean =
@@ -622,12 +741,16 @@ object GeoParquetFileFormat extends Logging {
     def key(field: StructField): String = columnKey(field.name, caseSensitive)
     def byKey(schema: StructType): Map[String, StructField] =
       schema.fields.map(field => key(field) -> field).toMap
-    // A geometry column without a value takes the SRID that the other files state
+    // A column without a value takes the SRID that the other files state
     def withSridOf(schema: StructType, others: Map[String, StructField]): StructType =
       StructType(schema.fields.map { field =>
         others.get(key(field)) match {
           case Some(other)
               if field.dataType == withAnySrid && SpatialTypeSupport.isGeometry(other.dataType) =>
+            field.copy(dataType = other.dataType)
+          case Some(other)
+              if field.dataType == anyGeographySrid &&
+                SpatialTypeSupport.isGeography(other.dataType) =>
             field.copy(dataType = other.dataType)
           case _ => field
         }
@@ -644,7 +767,8 @@ object GeoParquetFileFormat extends Logging {
             throw new IllegalArgumentException(
               s"Column '${field.name}' is a geometry column in some files and a geography " +
                 "column in others")
-          } else if (!isGeometry) {
+          } else if (!isGeometry && field.dataType != anyGeographySrid &&
+            other.dataType != anyGeographySrid) {
             throw new IllegalArgumentException(
               s"The files state different SRIDs for the geography column '${field.name}': " +
                 s"${field.dataType.sql} and ${other.dataType.sql}. A schema that gives the " +
@@ -720,6 +844,14 @@ object GeoParquetFileFormat extends Logging {
                   if SpatialTypeSupport.isNativeGeometry(field.dataType) &&
                     SpatialTypeSupport.isNativeGeometry(settled) =>
                 field.copy(dataType = settled)
+              // A file states a CRS for a geography column that it has no value in, which may
+              // be another than the one of the files with values. And a GeoParquet 1 file
+              // stores a geography column as Sedona's own geography type is serialized, which
+              // the schema that Spark left in the file names.
+              case Some(settled)
+                  if SpatialTypeSupport.isGeography(field.dataType) &&
+                    SpatialTypeSupport.isNativeGeography(settled) =>
+                field.copy(dataType = settled)
               case _ => field
             }
           })
@@ -783,7 +915,7 @@ object GeoParquetFileFormat extends Logging {
         // this build of Sedona may not use. The Parquet schema decides for such columns and
         // for no other column.
         converter
-          .geospatialType(parquetField)
+          .geospatialType(parquetField, column = true)
           .map { dataType =>
             if (parquetField.isRepetition(Type.Repetition.REPEATED)) {
               // A repeated field is an array of its values, with or without the list
